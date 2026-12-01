@@ -1,0 +1,23 @@
+{
+  "name": "sistema-rsouza",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.13.0" },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "server": "node codigo-fonte/server/index.js",
+    "build": "vite build",
+    "start": "NODE_ENV=production node codigo-fonte/server/index.js",
+    "test": "node --test tests/*.test.js",
+    "db:inspect": "node server/inspect.js"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "vite": "^7.1.12"
+  }
+}
