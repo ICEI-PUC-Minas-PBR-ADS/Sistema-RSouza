@@ -91,6 +91,7 @@ async function api(path, method = 'GET', body) {
   if (!response.ok) throw Object.assign(new Error(data.error || `Falha na solicitação (${response.status}).`), { status: response.status });
   return data;
 }
+const digitsOnly = value => String(value || '').replace(/\D/g, '');
 function Input({ label, value, onChange, type = 'text', ...props }) {
   return <label>{label}<input type={type} value={value ?? ''} onChange={event => onChange(event.target.value)} {...props} /></label>;
 }
@@ -188,7 +189,12 @@ function App() {
         ['whatsappContacts', 'whatsapp/contacts'],
       ];
       const results = await Promise.all(requests.map(([, path]) => api(path)));
-      setData(Object.fromEntries(requests.map(([key], i) => [key, results[i]])));
+      setData(Object.fromEntries(requests.map(([key], i) => [
+        key,
+        key === 'whatsappContacts'
+          ? (Array.isArray(results[i]) ? results[i] : (Array.isArray(results[i]?.contacts) ? results[i].contacts : []))
+          : results[i],
+      ])));
       if (page === 'clients' && appliedFilters !== null) setFilteredClients(await api(`clients?${new URLSearchParams(appliedFilters)}`));
     } finally { setLoading(false); }
   }
@@ -264,8 +270,11 @@ function App() {
       if (type === 'whatsapp-individual') {
         // Envia mensagem via Evolution API
         const { contactId, phone, name, message, delay, linkPreview } = values;
-        if (!phone || !message) throw new Error('Telefone e mensagem são obrigatórios');
-        const result = await api('whatsapp/send/text', 'POST', { number: phone, text: message, delay: delay ? Number(delay) : undefined, linkPreview: Boolean(linkPreview) });
+        const normalizedPhone = String(phone || '').replace(/\D/g, '');
+        const trimmedMessage = String(message || '').trim();
+        if (!normalizedPhone || !trimmedMessage) throw new Error('Informe o telefone e a mensagem antes de enviar.');
+        if (normalizedPhone.length < 10 || normalizedPhone.length > 15) throw new Error('Informe o telefone completo com código do país e DDD, usando entre 10 e 15 dígitos.');
+        const result = await api('whatsapp/send/text', 'POST', { number: normalizedPhone, text: trimmedMessage, delay: delay ? Number(delay) : undefined, linkPreview: Boolean(linkPreview) });
         setNotice({ text: `Mensagem enviada com sucesso! ID: ${result.messageId}` });
         setModal(null);
         return;
@@ -298,7 +307,32 @@ function App() {
   const campaignInterests = uniqueTags(data.campaignClients.flatMap(client => client.interesses)).sort((a, b) => a.localeCompare(b, 'pt-BR'));
   const campaignPreferences = uniqueTags(data.campaignClients.flatMap(client => client.preferencias)).sort((a, b) => a.localeCompare(b, 'pt-BR'));
   const activeFilterCount = Object.values(filters).filter(Boolean).length;
-  const contacts = Array.isArray(data.whatsappContacts) ? data.whatsappContacts : [];
+  const contacts = (() => {
+    const byPhone = new Map();
+    for (const contact of (Array.isArray(data.whatsappContacts) ? data.whatsappContacts : [])) {
+      const phone = digitsOnly(contact.phone);
+      if (!phone) continue;
+      byPhone.set(phone, {
+        id: contact.id || `whatsapp-${phone}`,
+        phone,
+        name: contact.name || 'Contato WhatsApp',
+      });
+    }
+    for (const client of data.clients) {
+      for (const phoneRow of (Array.isArray(client.telefones) ? client.telefones : [])) {
+        const phone = digitsOnly(phoneRow.numero);
+        if (!phone) continue;
+        if (!byPhone.has(phone)) {
+          byPhone.set(phone, {
+            id: `client-${client.CNPJ}-${phone}`,
+            phone,
+            name: client.nome_fantasia || client.razao_social || 'Empresa',
+          });
+        }
+      }
+    }
+    return Array.from(byPhone.values()).sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+  })();
   const filterFields = (values, update, tags = { interests, preferences }) => <div className="filter-fields">
     <label>Interesse<select value={values.interesse} onChange={event => update({ ...values, interesse: event.target.value })}><option value="">Qualquer interesse</option>{tags.interests.map(value => <option key={value}>{value}</option>)}</select></label>
     <label>Preferência<select value={values.preferencia} onChange={event => update({ ...values, preferencia: event.target.value })}><option value="">Qualquer preferência</option>{tags.preferences.map(value => <option key={value}>{value}</option>)}</select></label>
@@ -362,8 +396,9 @@ function App() {
           receives: 'Destinatários e status das simulações.',
           interactions: 'Registre respostas e atendimentos.',
           database: 'Tabelas salvas no SQLite (somente leitura).',
+          'whatsapp-individual': 'Envie uma mensagem direta e acompanhe o status da entrega.',
         }[page]}</p></div>
-          {titles[page] && page !== 'receives' ? <button className="primary" disabled={busy} onClick={() => open(page)}>+ Cadastrar {titles[page]}</button> : <button className="secondary" disabled={loading} onClick={() => reload().catch(report)}>{loading ? 'Atualizando...' : '↻ Atualizar'}</button>}
+          {titles[page] && page !== 'receives' ? <button className="primary" disabled={busy} onClick={() => open(page)}>{page === 'whatsapp-individual' ? '+ Nova mensagem' : `+ Cadastrar ${titles[page]}`}</button> : <button className="secondary" disabled={loading} onClick={() => reload().catch(report)}>{loading ? 'Atualizando...' : '↻ Atualizar'}</button>}
         </div>
         {notice && <div className={`notice ${notice.error ? 'error' : 'success'}`}>{notice.text}</div>}
         {page === 'dashboard' && data.dashboard && <>
@@ -430,8 +465,8 @@ function App() {
         </>}
       </main>
     </div>
-    {modal && <Dialog labelledBy="modal-title" wide={['clients', 'campaigns'].includes(modal.type)} busy={busy} onClose={() => setModal(null)}>
-      <div className="card-heading"><h2 id="modal-title">{modal.id !== null ? 'Editar' : 'Cadastrar'} {titles[modal.type]}</h2><button className="text-button" aria-label="Fechar formulário" disabled={busy} onClick={() => setModal(null)}>✕</button></div>
+    {modal && <Dialog labelledBy="modal-title" wide={['clients', 'campaigns', 'whatsapp-individual'].includes(modal.type)} busy={busy} onClose={() => setModal(null)}>
+      <div className="card-heading"><h2 id="modal-title">{modal.type === 'whatsapp-individual' ? 'Enviar mensagem pelo WhatsApp' : `${modal.id !== null ? 'Editar' : 'Cadastrar'} ${titles[modal.type]}`}</h2><button className="text-button" aria-label="Fechar formulário" disabled={busy} onClick={() => setModal(null)}>✕</button></div>
       {notice?.error && <div className="notice error">{notice.text}</div>}
       <form onSubmit={save} aria-busy={busy}>
         {modal.type === 'clients' && <>
@@ -788,12 +823,17 @@ function App() {
         </>}
         {modal.type === 'whatsapp-individual' && <>
           <div className="form-section">
-            <h3>Enviar Mensagem WhatsApp Individual</h3>
-            <p className="section-hint">Escolha um contato cadastrado ou digite um número manualmente. O envio é real via Evolution API.</p>
-            
-            <div className="form-grid">
+            <div className="whatsapp-form-heading">
+              <span className="whatsapp-status-dot" aria-hidden="true"></span>
+              <div>
+                <h3>Nova conversa</h3>
+                <p>O envio é realizado em tempo real pela Evolution API.</p>
+              </div>
+            </div>
+
+            <div className="whatsapp-recipient-grid">
               <label className="field-group">
-                <span>Selecionar contato (opcional)</span>
+                <span>Contato cadastrado</span>
                 <select value={modal.values.contactId || ''} onChange={event => {
                   const selected = event.target.value;
                   if (selected) {
@@ -808,50 +848,67 @@ function App() {
                   }
                   field('contactId', selected);
                 }}>
-                  <option value="">— Escolha um contato ou digite manualmente —</option>
+                  <option value="">Nenhum — informar manualmente</option>
                   {contacts.length > 0 ? (
                     contacts.map(contact => <option key={contact.id} value={contact.id}>{contact.name || 'Sem nome'} • {contact.phone}</option>)
                   ) : (
-                    <option value="" disabled>Nenhum contato cadastrado. Digite o telefone manualmente.</option>
+                    <option value="" disabled>Não há contatos cadastrados</option>
                   )}
                 </select>
               </label>
-              
+
               <label className="field-group">
-                <span>Telefone (formato 55+DDD+número)</span>
-                <Input label="Telefone" required type="tel" maxLength={20} value={modal.values.phone} onChange={value => field('phone', value)} placeholder="Ex.: 5511999999999" />
+                <span>Telefone com país e DDD</span>
+                <input required type="tel" inputMode="tel" maxLength={20} value={modal.values.phone} onChange={event => field('phone', event.target.value)} placeholder="5511999999999" aria-describedby="whatsapp-phone-hint" />
+                <small id="whatsapp-phone-hint" className="field-hint">Exemplo: 55 + DDD + número, somente usado para o destinatário.</small>
               </label>
             </div>
-            
+
             <label className="field-group full-width">
-              <span>Nome do contato</span>
-              <Input label="Nome" value={modal.values.name} onChange={value => field('name', value)} placeholder="Opcional" />
+              <span>Nome do contato <em>(opcional)</em></span>
+              <input value={modal.values.name} onChange={event => field('name', event.target.value)} maxLength={100} placeholder="Ex.: Oficina Central" />
             </label>
-            
-            <label className="field-group full-width">
-              <span>Mensagem</span>
-              <textarea required maxLength={4096} rows={5} value={modal.values.message} onChange={event => field('message', event.target.value)} placeholder="Digite sua mensagem..." />
-              <div style={{display: 'flex', justifyContent: 'space-between', marginTop: '4px'}}>
-                <small className="field-hint">Máximo 4096 caracteres. Não use templates - mensagem de texto livre.</small>
-                <small className="field-hint" style={{color: modal.values.message && modal.values.message.length > 4000 ? '#c00' : 'inherit'}}>{modal.values.message?.length || 0}/4096</small>
-              </div>
-            </label>
-            
-            <div className="form-grid">
-              <Input label="Delay (ms, opcional)" type="number" min="0" value={modal.values.delay} onChange={value => field('delay', value)} placeholder="Ex: 1000" />
+
+            <div className="whatsapp-message-grid">
               <label className="field-group">
-                <span>Link Preview</span>
+                <span>Mensagem</span>
+                <textarea required maxLength={4096} rows={7} value={modal.values.message} onChange={event => field('message', event.target.value)} placeholder="Escreva a mensagem que será enviada..." aria-describedby="whatsapp-message-hint" />
+                <div className="message-counter">
+                  <small id="whatsapp-message-hint" className="field-hint">Texto livre. Revise nomes, valores e links antes do envio.</small>
+                  <small className={`field-hint ${modal.values.message?.length > 4000 ? 'counter-warning' : ''}`}>{modal.values.message?.length || 0}/4096</small>
+                </div>
+              </label>
+
+              <aside className="whatsapp-preview" aria-label="Prévia da mensagem">
+                <span>Prévia</span>
+                <div className="whatsapp-preview-bubble">
+                  {modal.values.message?.trim() || 'Sua mensagem aparecerá aqui.'}
+                </div>
+              </aside>
+            </div>
+
+            <div className="whatsapp-options">
+              <label className="field-group">
+                <span>Intervalo antes do envio</span>
+                <input type="number" min="0" max="60000" inputMode="numeric" value={modal.values.delay} onChange={event => field('delay', event.target.value)} placeholder="0 ms" />
+                <small className="field-hint">Atraso opcional em milissegundos.</small>
+              </label>
+              <label className="field-group">
+                <span>Prévia de links</span>
                 <select value={String(modal.values.linkPreview)} onChange={event => field('linkPreview', event.target.value === 'true')}>
-                  <option value="false">Desativado</option>
-                  <option value="true">Ativado</option>
+                  <option value="false">Desativada</option>
+                  <option value="true">Ativada</option>
                 </select>
               </label>
             </div>
-            
-            <p className="help-text">⚠️ O envio é real via Evolution API (WhatsApp Baileys). A mensagem será entregue ao destinatário. Certifique-se de ter autorização (opt-in) antes de enviar.</p>
+
+            <div className="whatsapp-real-warning" role="note">
+              <strong>Envio real</strong>
+              <span>Esta ação entrega a mensagem ao destinatário. Confirme o número e tenha autorização para contato.</span>
+            </div>
           </div>
         </>}
-        <div className="form-actions"><button type="button" className="secondary" disabled={busy} onClick={() => setModal(null)}>Cancelar</button><button className="primary" disabled={busy}>{busy ? 'Enviando...' : 'Enviar mensagem'}</button></div>
+        <div className="form-actions"><button type="button" className="secondary" disabled={busy} onClick={() => setModal(null)}>Cancelar</button><button className="primary" disabled={busy || (modal.type === 'whatsapp-individual' && (!String(modal.values.phone || '').replace(/\D/g, '') || !String(modal.values.message || '').trim()))}>{busy ? 'Enviando...' : modal.type === 'whatsapp-individual' ? 'Enviar agora' : 'Salvar'}</button></div>
       </form>
     </Dialog>}
     {confirmation && <Dialog role="alertdialog" labelledBy="confirm-title" describedBy="confirm-detail" busy={busy} onClose={() => setConfirmation(null)}>
