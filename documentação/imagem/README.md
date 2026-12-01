@@ -1,4 +1,0 @@
-
-# Imagem
-
-> Imagens do projeto.
