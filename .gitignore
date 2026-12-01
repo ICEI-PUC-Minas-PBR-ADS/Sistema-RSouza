@@ -5,6 +5,12 @@ node_modules/
 .env
 .env.local
 .env.*.local
+*.env
+Evolution-API/.env.example
+
+# Local credentials and session artifacts
+cookies.txt
+login.json
 
 # Build output
 dist/
