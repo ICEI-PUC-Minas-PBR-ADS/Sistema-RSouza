@@ -218,20 +218,15 @@ ALTER TABLE `Pusher` ADD CONSTRAINT `Pusher_instanceId_fkey` FOREIGN KEY (`insta
 
 -- RenameIndex
 ALTER TABLE `Chat` ADD INDEX `Chat_instanceId_idx` (`instanceId`);
-ALTER TABLE `Chat` DROP INDEX `Chat_instanceId_fkey`;
 
 -- RenameIndex
 ALTER TABLE `Contact` ADD INDEX `Contact_instanceId_idx` (`instanceId`);
-ALTER TABLE `Contact` DROP INDEX `Contact_instanceId_fkey`;
 
 -- RenameIndex
 ALTER TABLE `Message` ADD INDEX `Message_instanceId_idx` (`instanceId`);
-ALTER TABLE `Message` DROP INDEX `Message_instanceId_fkey`;
 
 -- RenameIndex
 ALTER TABLE `MessageUpdate` ADD INDEX `MessageUpdate_instanceId_idx` (`instanceId`);
-ALTER TABLE `MessageUpdate` DROP INDEX `MessageUpdate_instanceId_fkey`;
 
 -- RenameIndex
 ALTER TABLE `MessageUpdate` ADD INDEX `MessageUpdate_messageId_idx` (`messageId`);
-ALTER TABLE `MessageUpdate` DROP INDEX `MessageUpdate_messageId_fkey`;

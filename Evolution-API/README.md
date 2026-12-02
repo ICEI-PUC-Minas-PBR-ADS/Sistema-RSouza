@@ -93,6 +93,21 @@ cp .env.example .env
 
 ### Database setup
 
+For this repository's local MySQL setup, copy `.env.example` to `.env`, keep
+`DATABASE_PROVIDER=mysql`, set `DATABASE_CONNECTION_URI`, then run:
+
+```bash
+npm ci
+npm run db:setup
+```
+
+The setup creates the configured database only if needed, deploys the MySQL
+migrations, and generates the Prisma client. It refuses to modify a non-empty
+database without a Prisma migration history.
+
+For PostgreSQL or other existing deployments, configure the corresponding
+provider and follow the provider-specific commands below.
+
 ```bash
 # Set the database provider
 export DATABASE_PROVIDER=postgresql  # or mysql

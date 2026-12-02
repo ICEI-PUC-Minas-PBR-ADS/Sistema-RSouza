@@ -20,7 +20,8 @@
     "db:validate": "node codigo-fonte/scripts/db-backup.js --validate",
     "db:maintenance": "node codigo-fonte/scripts/maintenance.js",
     "db:migrate": "node codigo-fonte/scripts/db-migrate.js",
-    "db:setup": "node codigo-fonte/scripts/db-setup.js"
+    "db:setup": "node codigo-fonte/scripts/db-setup.js",
+    "db:setup:all": "npm run db:setup && npm --prefix Evolution-API run db:setup"
   },
   "dependencies": {
     "express": "^5.1.0",

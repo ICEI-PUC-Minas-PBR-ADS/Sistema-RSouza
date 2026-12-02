@@ -11,15 +11,13 @@ const production = process.env.NODE_ENV === 'production';
 if (production && (!process.env.ADMIN_PASSWORD || !process.env.SESSION_SECRET)) {
   throw new Error('Configure ADMIN_PASSWORD e SESSION_SECRET no .env antes de iniciar em produção.');
 }
-const migrationDatabase = 'bd_rsouza_autopecas_migracao_20261128_094704';
-if (process.env.DB_NAME?.trim() !== migrationDatabase) {
-  throw new Error(`O backend exige DB_NAME=${migrationDatabase} nesta etapa; nenhuma conexão foi aberta.`);
-}
+const database = process.env.DB_NAME?.trim();
+if (!database) throw new Error('Configure DB_NAME no arquivo .env antes de iniciar o servidor.');
 const clientPool = await createPool();
 try {
   const [databaseContext] = await clientPool.execute('SELECT DATABASE() AS selected_database');
-  if (databaseContext[0]?.selected_database !== migrationDatabase) {
-    throw new Error('O banco MariaDB selecionado não corresponde ao staging de migração; inicialização interrompida.');
+  if (databaseContext[0]?.selected_database !== database) {
+    throw new Error('O banco MariaDB conectado não corresponde ao DB_NAME configurado; inicialização interrompida.');
   }
 } catch (error) {
   await closePool(clientPool);
@@ -43,7 +41,7 @@ const app = createMariaDbApp(clientPool, {
     ? allowedOrigins
     : production ? [] : ['http://127.0.0.1:5173', 'http://localhost:5173'],
 }, { clientStore: createMariaDbClientStore(clientPool) });
-console.log(`[MySQL] Backend usando exclusivamente o banco ${migrationDatabase}.`);
+console.log(`[MySQL] Backend usando exclusivamente o banco ${database}.`);
 if (production) {
   if (!existsSync('dist/index.html')) throw new Error('Execute npm run build antes de npm start.');
   app.use(express.static(resolve('dist')));

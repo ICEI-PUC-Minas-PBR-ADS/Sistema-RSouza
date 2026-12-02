@@ -6,8 +6,13 @@ import { existsSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createPool, closePool, transaction } from '../server/db-pool.js';
 import { demoCnpj } from '../server/database.js';
+import { mariaDbDateTime } from '../server/mariadb-app.js';
 
 const migrationDatabase = 'bd_rsouza_autopecas_migracao_20261128_094704';
+
+test('MariaDB DATETIME values use UTC SQL format without ISO timezone suffix', () => {
+  assert.equal(mariaDbDateTime('2026-11-28T16:19:45.287Z'), '2026-11-28 16:19:45');
+});
 
 test('MariaDB backend persists client, campaign and communication CRUD in isolated staging', { timeout: 40_000 }, async t => {
   const suffix = `${process.pid}-${Date.now()}`;

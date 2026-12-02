@@ -43,7 +43,7 @@ const toIso = (value, name) => {
   if (!value || Number.isNaN(time.getTime())) throw new Error(`Informe ${name} válido.`);
   return time.toISOString();
 };
-const badge = value => <span className={`badge ${['Ativo', 'Simulada', 'Enviado', 'Interessado', 'Concedido'].includes(value) ? 'interested' : ['Cancelada', 'Inativo', 'Revogado'].includes(value) ? 'not_interested' : 'scheduled'}`}>{value === 'Enviado' ? 'Enviado (simulado)' : value}</span>;
+const badge = value => <span className={`badge ${['Ativo', 'Simulada', 'Enviado', 'Interessado', 'Concedido'].includes(value) ? 'interested' : ['Cancelada', 'Inativo', 'Revogado'].includes(value) ? 'not_interested' : 'scheduled'}`}>{value === 'Enviado' ? 'Enviado' : value === 'Simulada' ? 'Concluída' : value}</span>;
 const keyOf = (type, row) => ({
   clients: row.CNPJ, employees: row.ID_FUNCIONARIO, campaigns: row.ID_CAMPANHA,
   channels: row.ID_CANAL, pieces: `${row.ID_CAMPANHA}/${row.numero_peca}`,
@@ -67,7 +67,7 @@ const initial = type => ({
   channels: { nome: '', tipo: '' },
   pieces: { ID_CAMPANHA: '', numero_peca: 1, tipo: '', nome_arquivo: '', formato: 'PNG' },
   publications: { ID_CAMPANHA: '', ID_CANAL: '', ...nowFields(), conteudo: '' },
-  interactions: { ID_CAMPANHA: '', CNPJ_CLIENTE: '', ID_ATENDENTE: '', data_hora: localTime(new Date()), tipo_interacao: 'Resposta demonstrativa', status: 'Em atendimento' },
+  interactions: { ID_CAMPANHA: '', CNPJ_CLIENTE: '', ID_ATENDENTE: '', data_hora: localTime(new Date()), tipo_interacao: 'Resposta', status: 'Em atendimento' },
   receives: { data_visualizacao: '' },
   'whatsapp-individual': { contactId: '', phone: '', name: '', message: '', delay: '', linkPreview: false },
 }[type]);
@@ -359,7 +359,6 @@ function App() {
       <Input label="Usuário" autoComplete="username" required value={login.username} onChange={value => setLogin({ ...login, username: value })} />
       <Input label="Senha" type="password" autoComplete="current-password" required maxLength={200} value={login.password} onChange={value => setLogin({ ...login, password: value })} />
       <button className="primary" disabled={busy}>{busy ? 'Entrando...' : 'Entrar no sistema →'}</button>
-      <div className="demo-note"><strong>Ambiente demonstrativo</strong><br />Sem envios reais. Os dados de exemplo são fictícios.</div>
     </form></section>
     </main>
   </>;
@@ -376,24 +375,21 @@ function App() {
       <label className="mobile-nav"><span>Navegar para</span><select aria-label="Navegar para" value={page} onChange={event => changePage(event.target.value)}>{pageGroups.map(group => <optgroup label={group.title} key={group.title}>{group.items.map(([key, label]) => <option value={key} key={key}>{label}</option>)}</optgroup>)}</select></label>
     </aside>
     <div className="workspace">
-      <header className="topbar"><span className="company-context"><small>Empresa de demonstração</small>{user.company}</span><div><span className="avatar">A</span><span>{user.username}</span><button className="text-button" disabled={busy} onClick={async () => {
+      <header className="topbar"><span className="company-context"><small>Central de relacionamento</small>{user.company}</span><div><span className="avatar">A</span><span>{user.username}</span><button className="text-button" disabled={busy} onClick={async () => {
         setBusy(true);
         try { await api('logout', 'POST'); setUser(null); setNotice(null); setModal(null); setConfirmation(null); }
         catch (error) { report(error); } finally { setBusy(false); }
       }}>Sair</button></div></header>
       <main id="conteudo-principal" tabIndex={-1} className="content">
-        {page !== 'whatsapp-individual' && (
-          <div className="demo-banner"><strong>DEMONSTRAÇÃO</strong><span>“Enviado” é simulado; não há envios reais nem confirmações do WhatsApp.</span></div>
-        )}
         <div className="page-heading"><div><h1>{pageTitle}</h1><p>{{
           dashboard: 'Acompanhe clientes, campanhas e interações.',
           clients: 'Cadastre empresas no MariaDB. O público e o consentimento de campanhas ainda usam a base SQLite legada.',
           employees: 'Gerencie responsáveis e atendentes.',
-          campaigns: 'Crie e simule campanhas com clientes SQLite; clientes MariaDB não são transferidos automaticamente.',
+          campaigns: 'Planeje campanhas e envie mensagens aos contatos selecionados.',
           channels: 'Canais disponíveis para as campanhas.',
           pieces: 'Metadados das peças vinculadas às campanhas.',
-          publications: 'Publicações simuladas por canal.',
-          receives: 'Destinatários e status das simulações.',
+          publications: 'Gerencie publicações por canal.',
+          receives: 'Destinatários e status dos envios.',
           interactions: 'Registre respostas e atendimentos.',
           database: 'Tabelas salvas no SQLite (somente leitura).',
           'whatsapp-individual': 'Envie uma mensagem direta e acompanhe o status da entrega.',
@@ -405,12 +401,11 @@ function App() {
           <div className="stats">{[
             ['Empresas cadastradas', data.dashboard.clientes, '', '♙'],
             ['Campanhas', data.dashboard.campanhas, `${data.dashboard.agendadas} ${data.dashboard.agendadas === 1 ? 'agendada' : 'agendadas'}`, '↗'],
-            ['Recebimentos simulados', data.dashboard.simulacoes, '', '▤'],
+            ['Recebimentos', data.dashboard.simulacoes, '', '▤'],
             ['Interações', data.dashboard.interacoes, '', '♡'],
           ].map(([title, value, subtitle, icon]) => <article className="stat" key={title}><span className="stat-icon">{icon}</span><p>{title}</p><strong>{value}</strong>{subtitle && <small>{subtitle}</small>}</article>)}</div>
           <div className="dashboard-grid"><section className="card"><div className="card-heading"><h2>Campanhas recentes</h2><button className="text-button" onClick={() => changePage('campaigns')}>Ver todas →</button></div><div className="table-scroll" tabIndex={0} role="region" aria-label="Campanhas recentes"><table><caption className="sr-only">Campanhas recentes</caption><thead><tr><th scope="col">Campanha</th><th scope="col">Responsável</th><th scope="col">Execução</th></tr></thead><tbody>{data.dashboard.recentes.map(row => <tr key={row.ID_CAMPANHA}><td><strong>{row.titulo_oferta}</strong><small>{date(row.data_agendamento)}</small></td><td>{row.responsavel_nome}</td><td>{badge(row.envio_mensagens)}</td></tr>)}</tbody></table></div></section>
-            <section className="flow-card"><h2>Como funciona</h2><ol><li>Cadastre o cliente</li><li>Filtre por perfil e gasto</li><li>Defina responsável e canais</li><li>Simule a campanha e registre o atendimento</li></ol><button className="primary" onClick={() => { changePage('campaigns'); open('campaigns'); }}>Criar campanha →</button></section></div>
-          <div className="privacy-card"><strong>Dados fictícios</strong><p>Gastos são informados manualmente; não há histórico comercial. Não contate os telefones de exemplo.</p></div>
+            <section className="flow-card"><h2>Como funciona</h2><ol><li>Cadastre o cliente</li><li>Filtre por perfil e gasto</li><li>Defina responsável e canais</li><li>Envie a campanha e registre o atendimento</li></ol><button className="primary" onClick={() => { changePage('campaigns'); open('campaigns'); }}>Criar campanha →</button></section></div>
         </>}
         
         {page === 'database' && data.database.map(table => <section className="card database-table" key={table.name}>
@@ -432,7 +427,7 @@ function App() {
             channels: ['ID / nome', 'Tipo', 'Ações'],
             pieces: ['Chave composta', 'Campanha', 'Arquivo / formato', 'Tipo', 'Ações'],
             publications: ['Publicação / campanha', 'Canal', 'Data / horário UTC', 'Conteúdo', 'Ações'],
-            receives: ['Cliente / campanha', 'Status de envio', 'Data de envio simulado', 'Visualização manual', 'Ações'],
+            receives: ['Cliente / campanha', 'Status de envio', 'Data de envio', 'Visualização', 'Ações'],
             interactions: ['Interação / cliente', 'Campanha', 'Atendente / data', 'Tipo / status', 'Ações'],
             'whatsapp-individual': ['Contato', 'Telefone', 'Status', 'Mensagem', 'Enviado em', 'Entregue em', 'Lida em', 'Ações'],
           }[page].map(title => <th scope="col" key={title}>{title}</th>)}</tr></thead><tbody>{rows.map(row => <tr key={keyOf(page, row)}>
@@ -444,9 +439,9 @@ function App() {
                 <button className="text-button danger" onClick={() => remove(page, row)} disabled={busy}>Excluir</button>
             </div></td></>}
             {page === 'employees' && <><td><strong>{row.nome}</strong><small>#{row.ID_FUNCIONARIO}</small></td><td>{row.especializacao === 'RESPONSAVEL_DIVULGACAO' ? 'Responsável divulgação' : 'Atendente WhatsApp'}</td><td>{row.supervisor_nome || '—'}</td><td>{controls(page, row)}</td></>}
-            {page === 'campaigns' && <><td><strong>{row.titulo_oferta}</strong><small>#{row.ID_CAMPANHA} • {row.responsavel_nome}</small></td><td>{date(row.data_agendamento)}</td><td>{badge(row.status)}<small>{badge(row.envio_mensagens)}</small></td><td>{row.destinatarios} cliente(s)<small>{row.canais.length} canal(is) • {row.simulados} simulado(s)</small></td><td><div className="actions wrap">
+            {page === 'campaigns' && <><td><strong>{row.titulo_oferta}</strong><small>#{row.ID_CAMPANHA} • {row.responsavel_nome}</small></td><td>{date(row.data_agendamento)}</td><td>{badge(row.status)}<small>{badge(row.envio_mensagens)}</small></td><td>{row.destinatarios} cliente(s)<small>{row.canais.length} canal(is) • {row.simulados} confirmação(ões)</small></td><td><div className="actions wrap">
               {['Rascunho', 'Agendada'].includes(row.envio_mensagens) && <button className="secondary small" disabled={busy} onClick={() => open(page, row)}>Editar</button>}
-              {row.status === 'Ativo' && ['Rascunho', 'Agendada'].includes(row.envio_mensagens) && <button className="secondary small demo-btn" disabled={busy} onClick={() => confirm('Simular campanha (Demonstração)?', '⚠️ Esta é uma SIMULAÇÃO DEMONSTRATIVA.\n\n• RECEBE será marcado como "Enviado" apenas em simulação.\n• Serão criadas publicações para os canais selecionados.\n• NENHUMA mensagem real será enviada pelo WhatsApp.\n• Não há integração com Evolution API neste processo.\n\nDeseja prosseguir com a simulação?', () => api(`campaigns/${row.ID_CAMPANHA}/simulate`, 'POST'), 'Simulação concluída. Consulte Recebimentos e Publicações.')}>Simular (Demonstração)</button>}
+              {row.status === 'Ativo' && ['Rascunho', 'Agendada'].includes(row.envio_mensagens) && <button className="primary small" disabled={busy || row.destinatarios < 1} onClick={() => confirm('Enviar campanha pelo WhatsApp?', `Esta ação enviará a mensagem real da campanha para todos os destinatários selecionados que tenham telefone e consentimento vigente.\n\nCampanha: ${row.titulo_oferta}\nDestinatários cadastrados: ${row.destinatarios}\n\nConfirme somente se tiver autorização para realizar os contatos.`, () => api(`campaigns/${row.ID_CAMPANHA}/execute-real`, 'POST', { confirm: true }), 'Envio real iniciado. Consulte as entregas da campanha.')}>Enviar WhatsApp</button>}
               {['Rascunho', 'Agendada'].includes(row.envio_mensagens) && <button className="text-button danger" disabled={busy} onClick={() => confirm('Cancelar campanha?', 'A campanha ficará Inativa e não será processada pelo agendador.', () => api(`campaigns/${row.ID_CAMPANHA}/cancel`, 'POST'), 'Campanha cancelada.')}>Cancelar</button>}
               {['Rascunho', 'Cancelada'].includes(row.envio_mensagens) && row.simulados === 0 && <button className="text-button danger" disabled={busy} onClick={() => remove(page, row)}>Excluir</button>}
               <button className="text-button" onClick={() => { changePage('receives'); setSearch(row.titulo_oferta); }}>Destinatários →</button>
@@ -460,8 +455,7 @@ function App() {
                 {row.metaStatus === 'FAILED' && row.errorMessage && <span className="help-text" title={row.errorMessage}>⚠️ {row.errorMessage.substring(0, 50)}...</span>}
               </div></td></>}
           </tr>)}</tbody></table></div></section>
-          {!rows.length && <div className="empty card"><h2>Nenhum registro encontrado</h2><p>Cadastre um registro, simule uma campanha ou ajuste os filtros.</p></div>}
-          {['receives', 'interactions', 'publications', 'pieces'].includes(page) && <p className="help-text">Dados demonstrativos. WhatsApp apenas abre texto preenchido para confirmação manual. Não há envio, upload de peças, leitura ou resposta automática. Não contate os números fictícios; para contatos reais, obtenha autorização antes de enviar.</p>}
+          {!rows.length && <div className="empty card"><h2>Nenhum registro encontrado</h2><p>Cadastre um registro, crie uma campanha ou ajuste os filtros.</p></div>}
         </>}
       </main>
     </div>
@@ -499,7 +493,7 @@ function App() {
 
           <div className="form-section">
             <h3>Financeiro</h3>
-            <Input label="Total gasto demonstrativo (R$)" required type="number" min="0" max="999999999.99" step="0.01" value={modal.values.total_gasto} onChange={value => field('total_gasto', value)} />
+            <Input label="Total gasto (R$)" required type="number" min="0" max="999999999.99" step="0.01" value={modal.values.total_gasto} onChange={value => field('total_gasto', value)} />
             <p className="help-text">Obrigatório. Informado manualmente, sem cálculo de vendas. Use 0 se não houver valor.</p>
           </div>
 
@@ -595,7 +589,7 @@ function App() {
               </label>
               
               <label className="field-group">
-                <span>Execução demonstrativa</span>
+                <span>Modo de execução</span>
                 <select value={modal.values.envio_mensagens} onChange={event => {
                   field('envio_mensagens', event.target.value);
                   if (event.target.value === 'Cancelada') field('status', 'Inativo');
@@ -714,8 +708,7 @@ function App() {
               </label>)}
             </div>
             
-            <p className="demo-note">⚠️ Exige ao menos um cliente e um canal. O agendador funciona com o servidor ligado. Peças são cadastradas separadamente após salvar.</p>
-            <p className="demo-note" style={{color: '#c62828', fontWeight: 600}}>⚠️ LEMBRETE: A simulação apenas marca RECEBE como "Enviado" e cria publicações. NENHUMA mensagem real é enviada pelo WhatsApp (Evolution API não é chamada).</p>
+            <p className="demo-note">Exige ao menos um cliente e um canal. O agendamento exige que o servidor esteja ligado. Peças podem ser cadastradas após salvar a campanha.</p>
           </div>
         </>}
         {modal.type === 'channels' && <>
@@ -786,12 +779,12 @@ function App() {
             <h3>Interação WhatsApp</h3>
             <p className="help-text">💡 Cada resposta tem seu próprio ID; várias interações podem pertencer ao mesmo cliente e campanha. Atendimento e respostas são registrados manualmente.</p>
             <label className="field-group">
-              <span>Cliente e campanha simulada</span>
+              <span>Cliente e campanha</span>
               <select required value={modal.values.ID_CAMPANHA && modal.values.CNPJ_CLIENTE ? `${modal.values.ID_CAMPANHA}/${modal.values.CNPJ_CLIENTE}` : ''} onChange={event => {
                 const [campaign, cnpj] = event.target.value.split('/');
                 field('ID_CAMPANHA', campaign); field('CNPJ_CLIENTE', cnpj || '');
               }}>
-                <option value="">Selecione um recebimento simulado</option>
+                <option value="">Selecione um recebimento</option>
                 {sent.map(row => <option key={keyOf('receives', row)} value={keyOf('receives', row)}>{row.cliente_nome} • {row.titulo_oferta}</option>)}
               </select>
             </label>
@@ -816,9 +809,9 @@ function App() {
         </>}
         {modal.type === 'receives' && <>
           <div className="form-section">
-            <h3>Visualização Demonstrativa</h3>
-            <p className="help-text">📝 Campo opcional. Deixe vazio para remover. Não indica leitura real no WhatsApp; é um registro manual de demonstração.</p>
-            <Input label="Visualização demonstrativa (data e hora local)" type="datetime-local" step="0.001" value={modal.values.data_visualizacao} onChange={value => field('data_visualizacao', value)} />
+            <h3>Visualização</h3>
+            <p className="help-text">Campo opcional. Deixe vazio para remover o registro de visualização.</p>
+            <Input label="Visualização (data e hora local)" type="datetime-local" step="0.001" value={modal.values.data_visualizacao} onChange={value => field('data_visualizacao', value)} />
           </div>
         </>}
         {modal.type === 'whatsapp-individual' && <>

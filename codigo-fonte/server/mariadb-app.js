@@ -1,5 +1,5 @@
 import express from 'express';
-import { randomBytes, scryptSync, timingSafeEqual, createHmac } from 'node:crypto';
+import { randomBytes, scryptSync, timingSafeEqual, createHmac, createHash } from 'node:crypto';
 import { transaction } from './db-pool.js';
 import { fail } from './errors.js';
 import { text, idOf, cnpjOf, money, filtersOf, arrayOf, enumOf, timestamp, dateOnly } from './validation.js';
@@ -35,6 +35,10 @@ function cnpjKeyOf(value) {
 function dateMillis(value) {
   const date = String(value);
   return Date.parse(date.includes('T') ? date : `${date.replace(' ', 'T')}Z`);
+}
+
+export function mariaDbDateTime(value) {
+  return new Date(value).toISOString().slice(0, 19).replace('T', ' ');
 }
 
 async function supervisorOf(pool, value) {
@@ -101,7 +105,7 @@ export async function executeMariaDbCampaign(pool, id, at = new Date()) {
     const eligible = audience.filter(row => row.consentimento === 'Concedido');
     if (!eligible.length) fail(409, 'Todos os destinatários revogaram o consentimento. Ajuste o público antes de simular.');
 
-    const now = at.toISOString();
+    const now = mariaDbDateTime(at);
     await connection.execute(`
       UPDATE recebe r JOIN cliente c ON c.CNPJ=r.CNPJ_CLIENTE
       SET r.data_envio=?,r.status_envio='Enviado'
@@ -122,7 +126,7 @@ export async function runScheduledMariaDb(pool, at = new Date()) {
     SELECT ID_CAMPANHA FROM campanha
     WHERE status='Ativo' AND envio_mensagens='Agendada' AND data_agendamento_dt<=?
     ORDER BY data_agendamento_dt,ID_CAMPANHA
-  `, [at.toISOString()]);
+  `, [mariaDbDateTime(at)]);
   let completed = 0;
   for (const campaign of due) {
     try {
@@ -398,8 +402,9 @@ export function createMariaDbApp(pool, config, { clientStore } = {}) {
     if (state === 'Cancelada' && status !== 'Inativo') fail(400, 'Uma campanha cancelada deve estar inativa.');
     let schedule = null;
     if (state === 'Agendada') {
-      schedule = timestamp(body.data_agendamento, 'Agendamento');
-      if (Date.parse(schedule) <= Date.now()) fail(400, 'Agendamento deve ser futuro.');
+      const validatedSchedule = timestamp(body.data_agendamento, 'Agendamento');
+      if (Date.parse(validatedSchedule) <= Date.now()) fail(400, 'Agendamento deve ser futuro.');
+      schedule = mariaDbDateTime(validatedSchedule);
     }
     let clients;
     if (body.filtros !== undefined && body.filtros !== null) {
@@ -520,7 +525,7 @@ export function createMariaDbApp(pool, config, { clientStore } = {}) {
     if (receive.status_envio !== 'Enviado') fail(409, 'Registre visualização somente após a simulação.');
     const time = req.body.data_visualizacao === null ? null : timestamp(req.body.data_visualizacao, 'Visualização');
     if (time && (Date.parse(time) < dateMillis(receive.data_envio) || Date.parse(time) > Date.now())) fail(400, 'Visualização deve estar entre o envio simulado e o momento atual.');
-    await pool.execute('UPDATE recebe SET data_visualizacao=? WHERE ID_CAMPANHA=? AND CNPJ_CLIENTE=?', [time, id, cnpj]);
+    await pool.execute('UPDATE recebe SET data_visualizacao=? WHERE ID_CAMPANHA=? AND CNPJ_CLIENTE=?', [time ? mariaDbDateTime(time) : null, id, cnpj]);
     res.json({ ok: true });
   });
 
@@ -565,7 +570,7 @@ export function createMariaDbApp(pool, config, { clientStore } = {}) {
         const attendant = await exists(pool, 'atendente_whatsapp', 'ID_ATENDENTE', idOf(body.ID_ATENDENTE));
         const time = timestamp(body.data_hora, 'Interação');
         if (Date.parse(time) < dateMillis(receive.data_envio) || Date.parse(time) > Date.now()) fail(400, 'Interação deve ocorrer após o envio simulado e não pode ser futura.');
-        return [cnpj, id, attendant, time, text(body.tipo_interacao, 'Tipo de interação', 50, true), text(body.status, 'Status da interação', 30)];
+        return [cnpj, id, attendant, mariaDbDateTime(time), text(body.tipo_interacao, 'Tipo de interação', 50, true), text(body.status, 'Status da interação', 30)];
       },
     },
   };
@@ -683,13 +688,16 @@ export function createMariaDbApp(pool, config, { clientStore } = {}) {
   app.get('/api/campaigns/:id/deliveries', async (req, res) => {
     try {
       const id = idOf(req.params.id)
+      const namespace = '6ba7b810-9dad-11d1-80b4-00c04fd430c8'
+      const hash = createHash('sha1').update(namespace + String(id)).digest('hex').slice(0, 32)
+      const deliveryCampaignId = hash.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5')
       const [deliveries] = await pool.execute(`
         SELECT d.*, co.name as contactName, co.phone as contactPhone
         FROM DELIVERY d
         LEFT JOIN CONTACT co ON d.contactId = co.id
-        WHERE d.campaignId = ?
+        WHERE d.campaignId IN (?, ?)
         ORDER BY d.createdAt DESC
-      `, [id])
+      `, [deliveryCampaignId, String(id)])
       res.json(deliveries)
     } catch (error) {
       console.error('Erro ao buscar entregas:', error)

@@ -55,7 +55,7 @@ function generateId(prefix) {
  */
 function generateDeterministicUUID(input) {
   const namespace = '6ba7b810-9dad-11d1-80b4-00c04fd430c8'; // UUID v5 namespace DNS
-  const hash = createHash('sha1').update(namespace + input).digest('hex');
+  const hash = createHash('sha1').update(namespace + input).digest('hex').slice(0, 32);
   return hash.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
 }
 

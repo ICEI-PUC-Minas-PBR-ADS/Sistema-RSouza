@@ -1,6 +1,6 @@
 import { EvolutionGateway } from '../evolution-gateway.js'
 import { fail } from '../errors.js'
-import { randomUUID } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
 
 /**
  * @typedef {Object} CampaignExecutionResult
@@ -82,13 +82,14 @@ export class MariaDbCampaignExecutor {
       completedAt: undefined
     }
 
-    // Atualiza estado operacional da campanha (não mexe em envio_mensagens)
-    await this.updateCampaignExecutionState(campaignId, 'RUNNING', { startedAt: new Date().toISOString() })
+    const deliveryCampaignId = await this.resolveDeliveryCampaignId(campaignId)
+    // Atualiza estado operacional da campanha real, não altera a tabela legada
+    await this.updateCampaignExecutionState(deliveryCampaignId, 'RUNNING', { startedAt: new Date().toISOString() })
 
     // Processa destinatários sequencialmente com rate limiting real
     for (const recipient of recipients) {
       try {
-        const { deliveryId } = await this.sendToRecipient(campaignId, recipient, publicationContent)
+        const { deliveryId } = await this.sendToRecipient(deliveryCampaignId, recipient, publicationContent)
         result.sent++
         result.deliveryIds.push(deliveryId)
       } catch (error) {
@@ -109,7 +110,7 @@ export class MariaDbCampaignExecutor {
     // Finaliza
     const completedAt = new Date().toISOString()
     const finalStatus = result.failed === 0 ? 'COMPLETED' : result.sent === 0 ? 'FAILED' : 'PARTIAL'
-    await this.updateCampaignExecutionState(campaignId, finalStatus, { completedAt: new Date().toISOString() })
+    await this.updateCampaignExecutionState(deliveryCampaignId, finalStatus, { completedAt: new Date().toISOString() })
 
     return {
       campaignId,
@@ -158,7 +159,7 @@ export class MariaDbCampaignExecutor {
     // Verifica se já existe registro em CAMPAIGN
     const [existing] = await this.pool.execute(
       `SELECT ID_CAMPANHA FROM CAMPAIGN WHERE ID_CAMPANHA = ?`,
-      [legacyCampaignId]
+      [deliveryCampaignId]
     )
 
     if (existing.length > 0) {
@@ -185,7 +186,7 @@ export class MariaDbCampaignExecutor {
       VALUES (?, 'default', ?, ?, ?, 'DRAFT', NOW(), NOW())
       ON DUPLICATE KEY UPDATE updatedAt = NOW()
     `, [
-      legacyCampaignId, // ID_CAMPANHA determinístico (INT → CHAR(36) padding)
+      deliveryCampaignId,
       legacy.titulo_oferta || `Campanha ${legacyCampaignId}`,
       legacy.templateId,
       legacy.variablesMapping || JSON.stringify({}),
@@ -198,9 +199,7 @@ export class MariaDbCampaignExecutor {
    * Gera UUID determinístico v5 (namespace DNS + string)
    */
   generateDeterministicUUID(input, namespace) {
-    // UUID v5 simplificado usando crypto nativo
-    const crypto = require('crypto')
-    const hash = crypto.createHash('sha1').update(namespace + input).digest('hex')
+    const hash = createHash('sha1').update(namespace + input).digest('hex').slice(0, 32)
     return hash.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5')
   }
 
@@ -227,6 +226,14 @@ export class MariaDbCampaignExecutor {
   }
 
   async getCampaignPublicationContent(campaignId) {
+    const [campaignRows] = await this.pool.execute(
+      'SELECT texto_mensagem FROM campanha WHERE ID_CAMPANHA=?',
+      [campaignId],
+    )
+    if (campaignRows.length && campaignRows[0].texto_mensagem?.trim()) {
+      return campaignRows[0].texto_mensagem
+    }
+
     // Busca a publicação vinculada à campanha via UTILIZA -> publicacao_canal
     const [rows] = await this.pool.execute(`
       SELECT pc.conteudo
@@ -245,41 +252,74 @@ export class MariaDbCampaignExecutor {
   }
 
   async getEligibleRecipients(campaignId) {
-    // Busca contatos da campanha com consentimento válido e telefone
-    // Une CAMPAIGN_CONTACT -> CONTACT -> CLIENTE_TELEFONE
-    // ATENÇÃO: Não há vínculo direto CONTACT -> CLIENTE por email.
-    // Usa CONTACT.phone como principal, com fallback para CLIENTE_TELEFONE via CNPJ se disponível.
+    // Usa exatamente o público salvo na tela de campanhas (RECEBE),
+    // combinado ao consentimento LGPD e aos telefones cadastrados da empresa.
     const [rows] = await this.pool.execute(`
       SELECT 
-        co.id as contactId,
-        co.phone as contactPhone,
-        co.name as contactName,
-        co.attributes,
-        co.optInStatus,
-        cc.variablesMapping,
-        cte.numero as telefone_cliente
-      FROM CAMPAIGN_CONTACT cc
-      JOIN CONTACT co ON cc.contactId = co.id
-      LEFT JOIN CLIENTE_TELEFONE cte ON cte.CNPJ_CLIENTE = (
-        SELECT CNPJ FROM CLIENTE WHERE email = co.name LIMIT 1
-      )
-      WHERE cc.campaignId = ? 
-        AND co.optInStatus = 'CONFIRMED'
-        AND (co.phone IS NOT NULL AND co.phone != '' OR cte.numero IS NOT NULL)
+        r.CNPJ_CLIENTE as cnpj,
+        c.razao_social,
+        c.nome_fantasia,
+        c.consentimento,
+        ct.numero as telefone,
+        ct.tipo as tipo
+      FROM recebe r
+      JOIN cliente c ON c.CNPJ = r.CNPJ_CLIENTE
+      JOIN cliente_telefone ct ON ct.CNPJ_CLIENTE = c.CNPJ
+      WHERE r.ID_CAMPANHA = ?
+        AND c.consentimento = 'Concedido'
+        AND ct.numero IS NOT NULL
+      ORDER BY r.CNPJ_CLIENTE, ct.numero
     `, [campaignId])
 
-    // Normaliza e formata telefones
-    return rows.map(row => {
-      const phone = row.contactPhone || row.telefone_cliente
-      return {
-        contactId: row.contactId,
-        phone: phone ? phone.replace(/\D/g, '') : '',
-        name: row.contactName,
-        attributes: row.attributes ? JSON.parse(row.attributes) : {},
-        optInStatus: row.optInStatus,
-        variablesMapping: row.variablesMapping ? JSON.parse(row.variablesMapping) : {}
+    const recipientsByCnpj = new Map()
+    for (const row of rows) {
+      const phone = this.formatPhone(row.telefone)
+      if (!phone || phone.length < 10) continue
+      const current = recipientsByCnpj.get(row.cnpj)
+      if (current && current.tipo === 'Móvel') continue
+      if (!current || row.tipo === 'Móvel') {
+        recipientsByCnpj.set(row.cnpj, {
+          cnpj: row.cnpj,
+          phone,
+          tipo: row.tipo,
+          name: row.nome_fantasia || row.razao_social || 'Contato',
+        })
       }
-    }).filter(r => r.phone && r.phone.length >= 10)
+    }
+
+    const recipients = []
+    for (const row of recipientsByCnpj.values()) {
+      const phone = row.phone
+      let [contactRows] = await this.pool.execute(
+        'SELECT id FROM CONTACT WHERE tenantId=? AND phone=?',
+        ['default', phone],
+      )
+      let contactId
+      if (contactRows.length) {
+        contactId = contactRows[0].id
+        await this.pool.execute(
+          "UPDATE CONTACT SET name=?, optInStatus='CONFIRMED', updatedAt=NOW() WHERE id=?",
+          [row.nome_fantasia || row.razao_social || `Contato ${phone}`, contactId],
+        )
+      } else {
+        contactId = `contact_${Date.now()}_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+        await this.pool.execute(
+          "INSERT INTO CONTACT (id, tenantId, phone, name, optInStatus, createdAt) VALUES (?, 'default', ?, ?, 'CONFIRMED', NOW())",
+          [contactId, phone, row.nome_fantasia || row.razao_social || `Contato ${phone}`],
+        )
+      }
+
+      recipients.push({
+        contactId,
+        cnpj: row.cnpj,
+        phone,
+        name: row.name,
+        attributes: {},
+        optInStatus: 'CONFIRMED',
+        variablesMapping: {},
+      })
+    }
+    return recipients
   }
 
   async sendToRecipient(campaignId, recipient, content) {
@@ -291,21 +331,28 @@ export class MariaDbCampaignExecutor {
 
     // Substitui variáveis no conteúdo
       const messageText = this.replaceVariables(content, recipient)
+    const numberCheck = await this.gateway.checkNumber(phone)
+    const numberResult = Array.isArray(numberCheck)
+      ? numberCheck.find(item => item?.number === phone || item?.jid?.startsWith(phone)) || numberCheck[0]
+      : numberCheck
+    if (numberResult?.exists === false) {
+      throw new Error(`Número ${phone} não existe no WhatsApp`)
+    }
 
       // 1. Verifica se já existe entrega para este destinatário+campanha (idempotência)
       const [existing] = await this.pool.execute(
-        `SELECT id, metaMessageId, metaStatus FROM DELIVERY 
+      `SELECT id, metaMessageId, metaStatus, renderedText FROM DELIVERY 
          WHERE campaignId = ? AND contactId = ? AND metaStatus IN ('QUEUED', 'SENT')
          FOR UPDATE`,
         [String(campaignId), recipient.contactId]
       )
 
-      if (existing.length > 0) {
+    if (existing.length > 0 && existing[0].renderedText === messageText) {
         return { deliveryId: existing[0].id, metaMessageId: existing[0].metaMessageId, skipped: true }
       }
 
       // Reserva slot QUEUED ANTES de enviar (idempotência e controle de concorrência)
-      const deliveryId = `del_${Date.now()}_${crypto.randomUUID?.() || Math.random().toString(36).substr(2, 9)}`
+      const deliveryId = `del_${Date.now()}_${randomUUID()}`
       const now = new Date().toISOString().replace('T', ' ').substring(0, 19)
 
       try {
@@ -315,7 +362,7 @@ export class MariaDbCampaignExecutor {
           id, tenantId, campaignId, contactId, contactPhone, contactName,
           templateId, metaMessageId, metaStatus, variablesUsed, renderedText,
           sentAt, createdAt, updatedAt
-        ) VALUES (?, 'default', ?, ?, ?, ?, NULL, NULL, 'QUEUED', ?, ?, NOW(), NOW())
+        ) VALUES (?, 'default', ?, ?, ?, ?, NULL, NULL, 'QUEUED', ?, ?, NULL, NOW(), NOW())
       `, [
         deliveryId,
         String(campaignId), // INT → CHAR(36) conversão explícita
@@ -323,8 +370,7 @@ export class MariaDbCampaignExecutor {
         recipient.phone, // JÁ FORMATADO
         recipient.name || 'Contato',
         JSON.stringify({}), // variablesUsed vazio para sendText
-        null, // renderedText será atualizado após envio
-        new Date().toISOString().replace('T', ' ').substring(0, 19)
+        null // renderedText será atualizado após envio
       ])
 
       // Tenta enviar (sem retry automático para evitar duplicatas)
@@ -458,17 +504,15 @@ export class MariaDbCampaignExecutor {
   }
 
   async updateCampaignExecutionState(campaignId, state, extra) {
-    // Atualiza apenas campos operacionais, NÃO mexe em envio_mensagens
-    // envio_mensagens controla simulação/agendamento, NÃO execução real
     const fields = []
     const values = []
 
     if (extra.startedAt) {
-      fields.push('data_agendamento_dt = ?')
+      fields.push('startedAt = ?')
       values.push(extra.startedAt)
     }
     if (extra.completedAt) {
-      fields.push('data_agendamento = ?')
+      fields.push('completedAt = ?')
       values.push(extra.completedAt)
     }
     if (extra.errorMessage) {
@@ -476,10 +520,14 @@ export class MariaDbCampaignExecutor {
       values.push(extra.errorMessage)
     }
 
-    if (fields.length > 0) {
-      values.push(campaignId)
-      await this.pool.execute(`UPDATE campanha SET ${fields.join(', ')}, updatedAt = NOW() WHERE ID_CAMPANHA = ?`, [...values])
-    }
+    fields.push('status = ?')
+    values.push(state)
+    fields.push('updatedAt = NOW()')
+    values.push(campaignId)
+    await this.pool.execute(
+      `UPDATE CAMPAIGN SET ${fields.join(', ')} WHERE ID_CAMPANHA = ?`,
+      [...values],
+    )
   }
 
   sleep(ms) {
