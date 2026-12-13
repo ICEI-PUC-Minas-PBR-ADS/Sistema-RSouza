@@ -1,5 +1,6 @@
 import { EvolutionGateway } from '../evolution-gateway.js'
 import { fail } from '../errors.js'
+import { mariaDbDateTime } from '../mariadb-app.js'
 import { createHash, randomUUID } from 'crypto'
 
 /**
@@ -78,13 +79,13 @@ export class MariaDbCampaignExecutor {
       failed: 0,
       errors: [],
       deliveryIds: [],
-      startedAt: new Date().toISOString(),
+      startedAt: mariaDbDateTime(new Date()),
       completedAt: undefined
     }
 
     const deliveryCampaignId = await this.resolveDeliveryCampaignId(campaignId)
     // Atualiza estado operacional da campanha real, não altera a tabela legada
-    await this.updateCampaignExecutionState(deliveryCampaignId, 'RUNNING', { startedAt: new Date().toISOString() })
+    await this.updateCampaignExecutionState(deliveryCampaignId, 'RUNNING', { startedAt: mariaDbDateTime(new Date()) })
 
     // Processa destinatários sequencialmente com rate limiting real
     for (const recipient of recipients) {
@@ -108,9 +109,9 @@ export class MariaDbCampaignExecutor {
     }
 
     // Finaliza
-    const completedAt = new Date().toISOString()
+    const completedAt = mariaDbDateTime(new Date())
     const finalStatus = result.failed === 0 ? 'COMPLETED' : result.sent === 0 ? 'FAILED' : 'PARTIAL'
-    await this.updateCampaignExecutionState(deliveryCampaignId, finalStatus, { completedAt: new Date().toISOString() })
+    await this.updateCampaignExecutionState(deliveryCampaignId, finalStatus, { completedAt: mariaDbDateTime(new Date()) })
 
     return {
       campaignId,

@@ -69,7 +69,7 @@ const initial = type => ({
   publications: { ID_CAMPANHA: '', ID_CANAL: '', ...nowFields(), conteudo: '' },
   interactions: { ID_CAMPANHA: '', CNPJ_CLIENTE: '', ID_ATENDENTE: '', data_hora: localTime(new Date()), tipo_interacao: 'Resposta', status: 'Em atendimento' },
   receives: { data_visualizacao: '' },
-  'whatsapp-individual': { contactId: '', phone: '', name: '', message: '', delay: '', linkPreview: false },
+  'whatsapp-individual': { contactId: '', phone: '', name: '', message: '', delay: '', linkPreview: false, force: true },
 }[type]);
 async function api(path, method = 'GET', body) {
   let response;
@@ -269,12 +269,12 @@ function App() {
       
       if (type === 'whatsapp-individual') {
         // Envia mensagem via Evolution API
-        const { contactId, phone, name, message, delay, linkPreview } = values;
+        const { contactId, phone, name, message, delay, linkPreview, force } = values;
         const normalizedPhone = String(phone || '').replace(/\D/g, '');
         const trimmedMessage = String(message || '').trim();
         if (!normalizedPhone || !trimmedMessage) throw new Error('Informe o telefone e a mensagem antes de enviar.');
         if (normalizedPhone.length < 10 || normalizedPhone.length > 15) throw new Error('Informe o telefone completo com código do país e DDD, usando entre 10 e 15 dígitos.');
-        const result = await api('whatsapp/send/text', 'POST', { number: normalizedPhone, text: trimmedMessage, delay: delay ? Number(delay) : undefined, linkPreview: Boolean(linkPreview) });
+        const result = await api('whatsapp/send/text', 'POST', { number: normalizedPhone, text: trimmedMessage, delay: delay ? Number(delay) : undefined, linkPreview: Boolean(linkPreview), force: Boolean(force) });
         setNotice({ text: `Mensagem enviada com sucesso! ID: ${result.messageId}` });
         setModal(null);
         return;

@@ -122,12 +122,17 @@ export function whatsappRoutes(app, pool) {
       const campaignId = await resolveIndividualCampaignId(pool);
       
       // 3. Verifica idempotência: já existe entrega QUEUED/SENT para este contato+campanha?
-      const [existingDelivery] = await pool.execute(
-        `SELECT id, metaMessageId, metaStatus FROM DELIVERY 
-         WHERE campaignId = ? AND contactId = ? AND metaStatus IN ('QUEUED', 'SENT')
-         FOR UPDATE`,
-        [campaignId, contactId]
-      );
+      // Permite bypass com force=true no body
+      const forceSend = req.body?.force === true;
+      let existingDelivery = [];
+      if (!forceSend) {
+        [existingDelivery] = await pool.execute(
+          `SELECT id, metaMessageId, metaStatus FROM DELIVERY 
+           WHERE campaignId = ? AND contactId = ? AND metaStatus IN ('QUEUED', 'SENT')
+           FOR UPDATE`,
+          [campaignId, contactId]
+        );
+      }
       
       let deliveryId;
       let metaMessageId = null;
@@ -160,8 +165,8 @@ export function whatsappRoutes(app, pool) {
         ]);
       }
       
-      // 5. Se já foi enviado (tem metaMessageId), não reenvia
-      if (metaMessageId) {
+      // 5. Se já foi enviado (tem metaMessageId), não reenvia (exceto se force=true)
+      if (metaMessageId && !forceSend) {
         console.log(`⚠️ Mensagem já enviada (metaMessageId: ${metaMessageId}), pulando reenvio`);
         return res.json({
           success: true,

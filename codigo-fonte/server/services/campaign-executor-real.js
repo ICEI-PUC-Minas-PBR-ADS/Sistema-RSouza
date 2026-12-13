@@ -1,5 +1,6 @@
 import { EvolutionGateway } from '../evolution-gateway.js'
 import { fail } from '../database.js'
+import { mariaDbDateTime } from '../mariadb-app.js'
 
 /**
  * @typedef {Object} CampaignExecutionResult
@@ -62,12 +63,12 @@ export class RealCampaignExecutor {
       failed: 0,
       errors: [],
       deliveryIds: [],
-      startedAt: new Date().toISOString(),
+      startedAt: mariaDbDateTime(new Date()),
       completedAt: undefined
     }
 
     // 4. Atualiza status da campanha
-    await this.updateCampaignStatus(campaignId, 'RUNNING', { startedAt: new Date().toISOString() })
+    await this.updateCampaignStatus(campaignId, 'RUNNING', { startedAt: mariaDbDateTime(new Date()) })
 
     // 5. Processa em lotes
     const batches = this.chunkArray(recipients, this.config.batchSize)
@@ -82,9 +83,9 @@ export class RealCampaignExecutor {
     }
 
     // Finaliza
-    result.completedAt = new Date().toISOString()
+    result.completedAt = mariaDbDateTime(new Date())
     const finalStatus = result.failed === 0 ? 'COMPLETED' : result.sent === 0 ? 'FAILED' : 'PARTIAL'
-    await this.updateCampaignStatus(campaignId, finalStatus, { completedAt: new Date().toISOString() })
+    await this.updateCampaignStatus(campaignId, finalStatus, { completedAt: mariaDbDateTime(new Date()) })
 
     return { ...result, completedAt: result.completedAt }
   }
