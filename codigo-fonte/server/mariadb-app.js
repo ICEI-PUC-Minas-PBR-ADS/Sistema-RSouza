@@ -670,7 +670,8 @@ export function createMariaDbApp(pool, config, { clientStore } = {}) {
       }
 
       const executor = getRealCampaignExecutor()
-      const result = await executor.executeCampaign(id, true)
+      const force = req.body?.force === true
+      const result = await executor.executeCampaign(id, true, force)
       res.json({ ...result, mode: 'real' })
     } catch (error) {
       console.error('Erro ao executar campanha real:', error)

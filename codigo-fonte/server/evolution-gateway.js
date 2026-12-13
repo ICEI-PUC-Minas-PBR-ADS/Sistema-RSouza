@@ -299,11 +299,20 @@ export class EvolutionGateway {
 
   // ===== Contatos =====
   async checkNumber(number) {
-    // Evolution API v2.3.8: POST /chat/checkNumber/{instanceName} com body { number }
-    return this.request(`/chat/checkNumber/${this.config.instance}`, {
-      method: 'POST',
-      body: JSON.stringify({ number })
-    })
+    // Evolution API: POST /chat/checkNumber/{instanceName} com body { number }
+    // Alguns endpoints podem não existir - trata 404 como "número existe" para não bloquear envio
+    try {
+      return await this.request(`/chat/checkNumber/${this.config.instance}`, {
+        method: 'POST',
+        body: JSON.stringify({ number })
+      })
+    } catch (error) {
+      if (error.message.includes('404')) {
+        console.warn(`⚠️ checkNumber endpoint não encontrado (404), assumindo que número existe: ${number}`)
+        return { exists: true }
+      }
+      throw error
+    }
   }
 
   async getProfilePicture(jid) {
@@ -321,7 +330,15 @@ export class EvolutionGateway {
   }
 
   async fetchContacts() {
-    return this.request(`/chat/fetchContacts/${this.config.instance}`)
+    try {
+      return await this.request(`/chat/fetchContacts/${this.config.instance}`)
+    } catch (error) {
+      if (error.message.includes('404')) {
+        console.warn(`⚠️ fetchContacts endpoint não encontrado (404)`)
+        return { contacts: [] }
+      }
+      throw error
+    }
   }
 
   // ===== Grupos =====

@@ -52,11 +52,12 @@ export class MariaDbCampaignExecutor {
    * @param {boolean} confirm - Explicit confirmation required
    * @returns {Promise<CampaignExecutionResult>}
    */
-  async executeCampaign(campaignId, confirm = false) {
+  async executeCampaign(campaignId, confirm = false, force = false) {
     if (!confirm) {
       throw new Error('Confirmação explícita obrigatória: envie confirm: true no body da requisição')
     }
 
+    this.force = force
     const startTime = new Date().toISOString()
 
     // 1. Busca campanha com validações (tabela campanha - legacy)
@@ -341,19 +342,22 @@ export class MariaDbCampaignExecutor {
     }
 
       // 1. Verifica se já existe entrega para este destinatário+campanha (idempotência)
-      const [existing] = await this.pool.execute(
-      `SELECT id, metaMessageId, metaStatus, renderedText FROM DELIVERY 
-         WHERE campaignId = ? AND contactId = ? AND metaStatus IN ('QUEUED', 'SENT')
-         FOR UPDATE`,
-        [String(campaignId), recipient.contactId]
-      )
+      // Se force=true, pula a verificação de idempotência
+      if (!this.force) {
+        const [existing] = await this.pool.execute(
+        `SELECT id, metaMessageId, metaStatus, renderedText FROM DELIVERY 
+           WHERE campaignId = ? AND contactId = ? AND metaStatus IN ('QUEUED', 'SENT')
+           FOR UPDATE`,
+          [String(campaignId), recipient.contactId]
+        )
 
-    if (existing.length > 0 && existing[0].renderedText === messageText) {
-        return { deliveryId: existing[0].id, metaMessageId: existing[0].metaMessageId, skipped: true }
+      if (existing.length > 0 && existing[0].renderedText === messageText) {
+          return { deliveryId: existing[0].id, metaMessageId: existing[0].metaMessageId, skipped: true }
+        }
       }
 
       // Reserva slot QUEUED ANTES de enviar (idempotência e controle de concorrência)
-      const deliveryId = `del_${Date.now()}_${randomUUID()}`
+      const deliveryId = `del_${Date.now().toString(36)}_${randomUUID().replaceAll('-', '').slice(0, 12)}`
       const now = new Date().toISOString().replace('T', ' ').substring(0, 19)
 
       try {
@@ -392,13 +396,16 @@ export class MariaDbCampaignExecutor {
       const metaMessageId = response.key?.id || response.messageId
 
       // Verifica duplicidade por metaMessageId (idempotência real)
-      const [existingByMeta] = await this.pool.execute(
-        `SELECT id FROM DELIVERY WHERE metaMessageId = ?`,
-        [metaMessageId]
-      )
+      // Se force=true, pula esta verificação também
+      if (!this.force) {
+        const [existingByMeta] = await this.pool.execute(
+          `SELECT id FROM DELIVERY WHERE metaMessageId = ?`,
+          [metaMessageId]
+        )
 
-      if (existingByMeta.length > 0) {
-        return { deliveryId: existingByMeta[0].id, metaMessageId, skipped: true }
+        if (existingByMeta.length > 0) {
+          return { deliveryId: existingByMeta[0].id, metaMessageId, skipped: true }
+        }
       }
 
       // Atualiza entrega com metaMessageId e status SENT
