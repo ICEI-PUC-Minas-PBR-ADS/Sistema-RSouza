@@ -2,11 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDatabase, seedDatabase, transaction, demoCnpj, runScheduled } from '../server/database.js';
 import { createApp } from '../server/app.js';
+import { createSqliteTestClientStore } from './sqlite-client-store.js';
 
-async function fixture(t) {
+async function fixture(t, overrides = {}) {
   const db = openDatabase(':memory:');
   seedDatabase(db);
-  const app = createApp(db, { username: 'admin', password: 'test-password', secret: 'test-only-secret', company: 'Teste', secure: false, allowedOrigins: ['http://127.0.0.1:5173'] });
+  const app = createApp(db, { username: 'admin', password: 'test-password', secret: 'test-only-secret', company: 'Teste', secure: false, allowedOrigins: ['http://127.0.0.1:5173'], ...overrides }, {
+    clientStore: createSqliteTestClientStore(db),
+  });
   const server = app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   t.after(async () => { await new Promise(resolve => server.close(resolve)); db.close(); });
@@ -18,7 +21,7 @@ async function fixture(t) {
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     if (response.headers.get('set-cookie')) cookie = response.headers.get('set-cookie').split(';')[0];
-    return { status: response.status, body: await response.json(), cookie: response.headers.get('set-cookie') };
+    return { status: response.status, body: await response.json(), cookie: response.headers.get('set-cookie'), headers: response.headers };
   };
   const login = () => request('login', 'POST', { username: 'admin', password: 'test-password' });
   return { db, request, login };
@@ -34,6 +37,17 @@ const campaignBody = () => ({
   envio_mensagens: 'Rascunho', status: 'Ativo', clientes: [demoCnpj(1)], canais: [1],
 });
 
+test('createApp requires an explicit client store and has no implicit SQLite fallback', () => {
+  const db = openDatabase(':memory:');
+  try {
+    assert.throws(() => createApp(db, {
+      username: 'admin', password: 'test-password', secret: 'test-only-secret', company: 'Teste',
+    }), /explicit clientStore/);
+  } finally {
+    db.close();
+  }
+});
+
 test('autenticação, limite de tentativas, origem e logout', async t => {
   const { request, login } = await fixture(t);
   assert.equal((await request('clients')).status, 401);
@@ -43,7 +57,7 @@ test('autenticação, limite de tentativas, origem e logout', async t => {
   const result = await login();
   assert.equal(result.status, 200);
   assert.match(result.cookie, /HttpOnly; SameSite=Strict/);
-  assert.equal((await request('me')).body.schemaVersion, 2);
+  assert.equal((await request('me')).body.schemaVersion, 5);
   assert.equal((await request('channels', 'POST', { nome: 'Origem local' }, { Origin: 'http://127.0.0.1:5173' })).status, 201);
   assert.equal((await request('channels', 'POST', { nome: 'X' }, { Origin: 'https://evil.example' })).status, 403);
   assert.equal((await request('logout', 'POST')).status, 200);
@@ -59,6 +73,20 @@ test('CLIENTE: CNPJ, e-mail único, limites, telefones e perfil 1:1', async t =>
   assert.equal((await request('clients', 'POST', body)).status, 201);
   assert.equal((await request('clients', 'POST', body)).status, 409);
   const row = (await request('clients')).body.find(client => client.CNPJ === body.CNPJ);
+  assert.equal((await request(`clients/${body.CNPJ}`)).body.cep, '30000000');
+  assert.equal((await request(`clients/${demoCnpj(999)}`)).status, 404);
+  const legacyCnpj = '12345678901234';
+  transaction(db, () => {
+    db.prepare('INSERT INTO CLIENTE(CNPJ,razao_social,email) VALUES (?,?,?)')
+      .run(legacyCnpj, 'Registro legado de teste', 'legacy-client@example.invalid');
+    db.prepare('INSERT INTO PERFIL_CLIENTE(CNPJ_CLIENTE) VALUES (?)').run(legacyCnpj);
+  });
+  assert.equal((await request(`clients/${legacyCnpj}`)).status, 200);
+  assert.equal((await request(`clients/${legacyCnpj}`, 'PUT', {
+    ...clientBody(8), CNPJ: legacyCnpj, email: 'legacy-client-updated@example.invalid',
+  })).status, 200);
+  assert.equal((await request(`clients/${legacyCnpj}`)).body.razao_social, 'Garagem de testes (fictícia)');
+  assert.equal((await request(`clients/${legacyCnpj}`, 'DELETE')).status, 200);
   assert.equal(row.pais, 'Brasil');
   assert.equal(row.total_gasto, 7500.5);
   assert.equal(row.telefones.length, 2);
@@ -67,7 +95,7 @@ test('CLIENTE: CNPJ, e-mail único, limites, telefones e perfil 1:1', async t =>
   assert.equal((await request('clients', 'POST', { ...clientBody(5), email: body.email.toUpperCase() })).status, 409);
   for (const override of [
     { CNPJ: '12345678901234' }, { CNPJ: '00000000000000' }, { email: 'invalid' }, { cep: '123' },
-    { total_gasto: -1 }, { total_gasto: '0.001' }, { total_gasto: '' }, { total_gasto: null },
+    { total_gasto: -1 }, { total_gasto: '0.001' }, { total_gasto: '' }, { total_gasto: null }, { total_gasto: '100000000.00' },
     { razao_social: 'x'.repeat(151) }, { preferencias: ['WhatsApp', 'whatsapp'] },
     { telefones: [{ numero: '123' }] }, { interesses: 'Filtros' },
     { telefones: [{ numero: '5531999990099', tipo: 'Móvel' }, { numero: '5531999990099', tipo: 'Fixo' }] },
@@ -93,6 +121,7 @@ test('segmentação combina interesse, preferência e limites inclusivos de gast
   assert.equal((await request('clients?interesse=suspensão')).body.length, 1);
   assert.equal((await request('clients?gasto_min=10&gasto_max=1')).status, 400);
   assert.equal((await request('clients?gasto_min=abc')).status, 400);
+  assert.equal((await request('campaign-clients?consentidos=1&interesse=Filtros')).body.length, 2);
   const campaign = await request('campaigns', 'POST', { ...campaignBody(), clientes: undefined, filtros: { interesse: 'Filtros', preferencia: 'WhatsApp', gasto_min: 10000 } });
   assert.equal(campaign.status, 201);
   const saved = (await request('campaigns')).body.find(row => row.ID_CAMPANHA === campaign.body.ID_CAMPANHA);
@@ -231,4 +260,85 @@ test('agendamento usa status Ativo/Inativo, é idempotente e ignora campanhas in
   assert.equal(runScheduled(db, new Date(Date.now() + 120000).toISOString()), 1);
   assert.equal(runScheduled(db, new Date(Date.now() + 120000).toISOString()), 0);
   assert.equal((await request('dashboard')).body.simulacoes, 1);
+});
+
+test('exclusão remove publicações manuais; histórico simulado é imutável', async t => {
+  const { db, request, login } = await fixture(t);
+  await login();
+  const now = new Date().toISOString();
+  const draft = await request('campaigns', 'POST', campaignBody());
+  const draftId = draft.body.ID_CAMPANHA;
+  const publication = { ID_CAMPANHA: draftId, ID_CANAL: 1, data_publicacao: now.slice(0, 10), horario: now.slice(11, 19), conteudo: 'Publicação manual' };
+  assert.equal((await request('publications', 'POST', publication)).status, 201);
+  assert.equal((await request(`campaigns/${draftId}`, 'DELETE')).status, 200);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM PUBLICACAO_CANAL').get().n, 0);
+
+  const simulated = await request('campaigns', 'POST', campaignBody());
+  const simulatedId = simulated.body.ID_CAMPANHA;
+  assert.equal((await request(`campaigns/${simulatedId}/simulate`, 'POST')).status, 200);
+  const automatic = (await request('publications')).body.find(row => row.ID_CAMPANHA === simulatedId);
+  assert.equal(automatic.origem, 'Simulacao');
+  assert.equal((await request(`publications/${automatic.ID_PUBLICACAO}`, 'PUT', { ...publication, ID_CAMPANHA: simulatedId })).status, 409);
+  assert.equal((await request(`publications/${automatic.ID_PUBLICACAO}`, 'DELETE')).status, 409);
+  assert.equal((await request('publications', 'POST', { ...publication, ID_CAMPANHA: simulatedId })).status, 409);
+
+  const interaction = { CNPJ_CLIENTE: demoCnpj(1), ID_CAMPANHA: simulatedId, ID_ATENDENTE: 3, data_hora: new Date().toISOString(), status: 'Em atendimento' };
+  assert.equal((await request('interactions', 'POST', interaction)).status, 201);
+  const manual = (await request('interactions')).body.find(row => row.ID_CAMPANHA === simulatedId);
+  assert.equal(manual.origem, 'Manual');
+  assert.equal((await request(`interactions/${manual.ID_INTERACAO}`, 'DELETE')).status, 200);
+  const inserted = db.prepare("INSERT INTO INTERACAO_WHATSAPP(CNPJ_CLIENTE,ID_CAMPANHA,ID_ATENDENTE,data_hora,status,origem) VALUES (?,?,?,?,'Migrado','Simulacao')")
+    .run(demoCnpj(1), simulatedId, 3, new Date().toISOString());
+  const simulatedInteraction = Number(inserted.lastInsertRowid);
+  assert.equal((await request(`interactions/${simulatedInteraction}`, 'PUT', { ...interaction, status: 'Concluído' })).status, 409);
+  assert.equal((await request(`interactions/${simulatedInteraction}`, 'DELETE')).status, 409);
+  assert.equal((await request(`campaigns/${simulatedId}`, 'DELETE')).status, 409);
+  assert.throws(() => db.prepare("UPDATE CAMPANHA SET titulo_oferta='alterado' WHERE ID_CAMPANHA=?").run(simulatedId), /imutável/);
+});
+
+test('cancelamento é terminal e bloqueia edição, peças e reativação', async t => {
+  const { request, login } = await fixture(t);
+  await login();
+  const created = await request('campaigns', 'POST', campaignBody());
+  const id = created.body.ID_CAMPANHA;
+  assert.equal((await request(`campaigns/${id}/cancel`, 'POST')).status, 200);
+  assert.equal((await request(`campaigns/${id}/cancel`, 'POST')).status, 409);
+  assert.equal((await request(`campaigns/${id}`, 'PUT', campaignBody())).status, 409);
+  assert.equal((await request('pieces', 'POST', { ID_CAMPANHA: id, numero_peca: 1, nome_arquivo: 'peca.png', formato: 'PNG' })).status, 409);
+  assert.equal((await request(`campaigns/${id}`, 'DELETE')).status, 200);
+});
+
+test('payload de campanha acima de 128kb é aceito dentro do JSON_LIMIT', async t => {
+  const { request, login } = await fixture(t);
+  await login();
+  assert.equal((await request('campaigns', 'POST', { ...campaignBody(), padding: 'x'.repeat(300_000) })).status, 201);
+  assert.equal((await request('campaigns', 'POST', { ...campaignBody(), padding: 'x'.repeat(2_200_000) })).status, 413);
+});
+
+test('cabeçalhos de segurança e HSTS condicionado ao cookie seguro', async t => {
+  const { request } = await fixture(t);
+  const response = await request('clients');
+  assert.equal(response.status, 401);
+  assert.match(response.headers.get('content-security-policy'), /default-src 'self'/);
+  assert.match(response.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(response.headers.get('x-frame-options'), 'DENY');
+  assert.match(response.headers.get('permissions-policy'), /camera=\(\)/);
+  assert.equal(response.headers.get('strict-transport-security'), null);
+
+  const secure = await fixture(t, { secure: true });
+  const secured = await secure.request('clients');
+  assert.match(secured.headers.get('strict-transport-security'), /max-age=31536000/);
+});
+
+test('rate limit de mutações por IP devolve 429 com Retry-After', async t => {
+  const { request, login } = await fixture(t, { rateLimitMax: 3 });
+  assert.equal((await login()).status, 200);
+  assert.equal((await request('channels', 'POST', { nome: 'Canal 1' })).status, 201);
+  assert.equal((await request('channels', 'POST', { nome: 'Canal 2' })).status, 201);
+  const limited = await request('channels', 'POST', { nome: 'Canal 3' });
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+  assert.equal((await request('channels')).status, 200);
 });

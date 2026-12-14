@@ -1,0 +1,330 @@
+/**
+ * Webhook Evolution API para MariaDB
+ * Adaptado de whatsapp-webhook.js para usar pool MariaDB (pool.execute)
+ * Mantém idempotência via tabela WEBHOOK_EVENT
+ */
+
+import { randomBytes } from 'node:crypto';
+
+/**
+ * Handler principal do webhook Evolution API
+ * @param {Object} pool - Pool MariaDB
+ * @returns {Function} Handler Express
+ */
+export function whatsappWebhookHandler(pool) {
+  return async function handleWhatsAppWebhook(req, res) {
+    // ===== Validação de segredo compartilhado (OBRIGATÓRIO) =====
+    const webhookSecret = process.env.EVOLUTION_WEBHOOK_SECRET;
+    if (!webhookSecret) {
+      console.error('❌ EVOLUTION_WEBHOOK_SECRET não configurado no .env');
+      return res.status(500).json({ error: 'Webhook secret não configurado no servidor' });
+    }
+
+    // Verifica segredo no header OU query param (compatível Evolution API)
+    const secretFromHeader = req.headers['x-webhook-secret'];
+    const secretFromQuery = req.query.token || req.query.secret;
+    const providedSecret = secretFromHeader || secretFromQuery;
+
+    if (!providedSecret || providedSecret !== webhookSecret) {
+      console.warn(`⚠️ Webhook rejeitado: segredo inválido (header: ${!!secretFromHeader}, query: ${!!secretFromQuery})`);
+      return res.status(401).json({ error: 'Segredo do webhook inválido' });
+    }
+
+    const startTime = Date.now();
+
+    try {
+      const { event, data, instance, tenantId } = req.body;
+
+      // Verifica se é nossa instância
+      const expectedInstance = process.env.EVOLUTION_INSTANCE || 'rsouza';
+      if (instance !== expectedInstance) {
+        console.warn(`Webhook ignorado: instância ${instance} != ${expectedInstance}`);
+        return res.status(200).send('OK');
+      }
+
+      const tenantIdFromReq = req.tenantId || 'default';
+
+      // Log do webhook recebido
+      console.log(`📥 Webhook: ${event} | Instance: ${instance} | Tenant: ${tenantIdFromReq}`);
+
+      // Registra evento para idempotência
+      const eventId = `${event}_${data?.key?.id || data?.messageId || Date.now()}_${randomBytes(3).toString('hex')}`;
+      await registerWebhookEvent(pool, tenantIdFromReq, eventId, event, req.body);
+
+      // Verifica idempotência
+      const existing = await pool.execute(
+        'SELECT 1 FROM WEBHOOK_EVENT WHERE eventId = ? AND processed = 1',
+        [eventId]
+      );
+      if (existing[0].length > 0) {
+        console.log(`⚠️ Evento duplicado ignorado: ${eventId}`);
+        return res.status(200).send('OK');
+      }
+
+      try {
+        switch (event) {
+          case 'messages.upsert':
+            await handleIncomingMessage(pool, data, tenantIdFromReq);
+            break;
+          case 'connection.update':
+            await handleConnectionUpdate(pool, data);
+            break;
+          case 'send.status':
+            await handleStatusUpdate(pool, data);
+            break;
+          case 'template.status':
+            await handleTemplateStatusUpdate(pool, data);
+            break;
+          case 'qrCode.updated':
+            await handleQRCodeUpdate(data);
+            break;
+          default:
+            console.log(`Evento não tratado: ${event}`);
+        }
+
+        // Marca como processado
+        await markWebhookProcessed(pool, eventId);
+        res.status(200).send('OK');
+      } catch (error) {
+        await markWebhookError(pool, eventId, error);
+        throw error;
+      }
+    } catch (error) {
+      console.error('❌ Erro no webhook:', error);
+      res.status(500).send('Internal Server Error');
+    }
+  };
+}
+
+async function registerWebhookEvent(pool, tenantId, eventId, eventType, payload) {
+  try {
+    await pool.execute(
+      `INSERT IGNORE INTO WEBHOOK_EVENT (id, tenantId, eventId, eventType, payload, createdAt)
+       VALUES (?, ?, ?, ?, ?, NOW())`,
+      [`evt_${Date.now()}_${randomBytes(4).toString('hex')}`, tenantId, eventId, eventType, JSON.stringify(payload)]
+    );
+  } catch (e) {
+    // Ignora duplicatas
+  }
+}
+
+async function markWebhookProcessed(pool, eventId) {
+  await pool.execute(
+    `UPDATE WEBHOOK_EVENT SET processed = 1, processedAt = NOW() WHERE eventId = ?`,
+    [eventId]
+  );
+}
+
+async function markWebhookError(pool, eventId, error) {
+  await pool.execute(
+    `UPDATE WEBHOOK_EVENT SET processed = 1, processedAt = NOW(), error = ?, retryCount = retryCount + 1 WHERE eventId = ?`,
+    [error.message, eventId]
+  );
+}
+
+async function handleIncomingMessage(pool, data, tenantId) {
+  if (!data?.messages || !Array.isArray(data.messages)) return;
+
+  for (const message of data.messages) {
+    // Ignora mensagens próprias
+    if (message.key?.fromMe) continue;
+
+    const from = message.key?.remoteJid?.replace('@s.whatsapp.net', '') || '';
+    const messageId = message.key?.id;
+    const timestamp = message.messageTimestamp;
+    const messageType = Object.keys(message.message || {})[0] || 'unknown';
+    const messageContent = message.message;
+
+    console.log(`📨 Mensagem recebida de ${from}: ${messageType}`);
+
+    // Busca ou cria contato
+    let [contactRows] = await pool.execute(
+      `SELECT * FROM CONTACT WHERE tenantId = ? AND phone = ?`,
+      [tenantId, from]
+    );
+
+    let contactId = null;
+    if (contactRows.length === 0) {
+      // Cria contato novo se não existir
+      contactId = `contact_${Date.now()}_${randomBytes(4).toString('hex')}`;
+      await pool.execute(
+        `INSERT INTO CONTACT (id, tenantId, phone, name, optInStatus, createdAt)
+         VALUES (?, ?, ?, ?, 'PENDING', NOW())`,
+        [contactId, tenantId, from, `Contato ${from}`]
+      );
+    } else {
+      contactId = contactRows[0].id;
+    }
+
+    // Extrai conteúdo da mensagem
+    let content = '';
+    let mediaUrl = '';
+    let mediaType = '';
+    let mimeType = '';
+    let fileSize = 0;
+
+    const msg = messageContent || {};
+
+    if (msg.conversation) {
+      content = msg.conversation;
+    } else if (msg.extendedTextMessage?.text) {
+      content = msg.extendedTextMessage.text;
+    } else if (msg.imageMessage) {
+      content = msg.imageMessage.caption || '';
+      mediaUrl = msg.imageMessage.url;
+      mediaType = 'image';
+      mimeType = msg.imageMessage.mimetype;
+      fileSize = msg.imageMessage.fileLength;
+    } else if (msg.videoMessage) {
+      content = msg.videoMessage.caption || '';
+      mediaUrl = msg.videoMessage.url;
+      mediaType = 'video';
+      mimeType = msg.videoMessage.mimetype;
+      fileSize = msg.videoMessage.fileLength;
+    } else if (msg.documentMessage) {
+      content = msg.documentMessage.caption || '';
+      mediaUrl = msg.documentMessage.url;
+      mediaType = 'document';
+      mimeType = msg.documentMessage.mimetype;
+      fileSize = msg.documentMessage.fileLength;
+    } else if (msg.audioMessage) {
+      mediaUrl = msg.audioMessage.url;
+      mediaType = 'audio';
+      mimeType = msg.audioMessage.mimetype;
+      fileSize = msg.audioMessage.fileLength;
+    } else if (msg.stickerMessage) {
+      mediaType = 'sticker';
+      mediaUrl = msg.stickerMessage.url;
+    } else if (msg.locationMessage) {
+      content = `Localização: ${msg.locationMessage.latitude}, ${msg.locationMessage.longitude}`;
+      if (msg.locationMessage.name) content += ` - ${msg.locationMessage.name}`;
+      if (msg.locationMessage.address) content += ` - ${msg.locationMessage.address}`;
+    } else if (msg.contactMessage) {
+      const contacts = msg.contactMessage.contacts || [];
+      content = contacts.map((c) => `${c.name?.formattedName || ''} - ${c.phones?.[0]?.phone || ''}`).join(', ');
+    } else if (msg.buttonsResponseMessage) {
+      content = `Botão: ${msg.buttonsResponseMessage.selectedButtonId} - ${msg.buttonsResponseMessage.selectedDisplayText}`;
+    } else if (msg.listResponseMessage) {
+      const selections = msg.listResponseMessage.selections || [];
+      content = `Lista: ${selections.map((s) => `${s.title} - ${s.description}`).join(', ')}`;
+    } else if (msg.reactionMessage) {
+      content = `Reação: ${msg.reactionMessage.emoji} à mensagem ${msg.reactionMessage.key?.id}`;
+    }
+
+    // Salva interação
+    const interactionId = `int_${Date.now()}_${randomBytes(4).toString('hex')}`;
+    await pool.execute(
+      `INSERT INTO INTERACTION (
+        id, tenantId, contactId, contactPhone, contactName,
+        direction, type, content, mediaUrl, mediaType, mimeType, fileSize,
+        messageId, messageTimestamp, processed, createdAt
+      ) VALUES (?, ?, ?, ?, ?, 'INBOUND', ?, ?, ?, ?, ?, ?, ?, ?, 0, NOW())`,
+      [
+        interactionId,
+        tenantId,
+        contactId,
+        from,
+        'Contato',
+        messageType,
+        content,
+        mediaUrl,
+        mediaType,
+        mimeType,
+        fileSize,
+        messageId,
+        timestamp
+      ]
+    );
+
+    console.log(`✅ Interação salva: ${interactionId}`);
+  }
+}
+
+async function handleStatusUpdate(pool, data) {
+  const { messageId, status, timestamp, errorCode, errorMessage } = data;
+
+  const statusMap = {
+    'SENT': 'SENT',
+    'DELIVERED': 'DELIVERED',
+    'READ': 'READ',
+    'FAILED': 'FAILED',
+    'EXPIRED': 'EXPIRED'
+  };
+
+  const mappedStatus = statusMap[data.status] || data.status;
+  const ts = timestamp ? new Date(timestamp * 1000).toISOString().replace('T', ' ').substring(0, 19) : new Date().toISOString().replace('T', ' ').substring(0, 19);
+
+  console.log(`📊 Status update: ${messageId} -> ${mappedStatus}`);
+
+  const updates = ['metaStatus = ?'];
+  const values = [mappedStatus];
+
+  if (mappedStatus === 'DELIVERED') {
+    updates.push('deliveredAt = ?');
+    values.push(ts);
+  }
+  if (mappedStatus === 'READ') {
+    updates.push('readAt = ?');
+    values.push(ts);
+  }
+  if (mappedStatus === 'FAILED') {
+    updates.push('failedAt = ?');
+    values.push(ts);
+    if (errorMessage) {
+      updates.push('errorCode = ?');
+      values.push(errorCode);
+      updates.push('errorMessage = ?');
+      values.push(errorMessage);
+    }
+  }
+  if (mappedStatus === 'SENT') {
+    // Verifica se já tem sentAt
+    const [existing] = await pool.execute(
+      'SELECT sentAt FROM DELIVERY WHERE metaMessageId = ?',
+      [data.messageId]
+    );
+    if (existing.length === 0 || !existing[0].sentAt) {
+      updates.push('sentAt = ?');
+      values.push(ts);
+    }
+  }
+
+  values.push(data.messageId);
+
+  const [result] = await pool.execute(
+    `UPDATE DELIVERY 
+     SET ${updates.join(', ')}, updatedAt = NOW()
+     WHERE metaMessageId = ?`,
+    values
+  );
+
+  console.log(`✅ Status atualizado: ${data.messageId} -> ${mappedStatus} (${result.affectedRows} rows)`);
+}
+
+async function handleConnectionUpdate(pool, data) {
+  console.log(`🔗 Connection update: ${data.instance} -> ${data.state}`);
+
+  // Salva estado para monitoramento
+  await pool.execute(
+    `INSERT INTO TENANT_WHATSAPP_CONFIG (tenantId, instanceName, connectionState, updatedAt)
+     VALUES ('default', ?, ?, NOW())
+     ON DUPLICATE KEY UPDATE connectionState = VALUES(connectionState), updatedAt = NOW()`,
+    [data.instance, JSON.stringify(data)]
+  );
+}
+
+async function handleTemplateStatusUpdate(pool, data) {
+  console.log(`📋 Template status: ${data.templateId} -> ${data.status}`);
+
+  await pool.execute(
+    `UPDATE WHATSAPP_TEMPLATE 
+     SET status = ?, lastSyncedAt = NOW(), syncError = ?
+     WHERE metaTemplateId = ?`,
+    [data.status, data.reason || null, data.templateId]
+  );
+}
+
+async function handleQRCodeUpdate(data) {
+  console.log(`📱 QR Code atualizado para instância: ${data.instance}`);
+  // Pode notificar frontend via WebSocket se necessário
+}

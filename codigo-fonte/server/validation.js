@@ -1,4 +1,4 @@
-import { fail } from './database.js';
+import { fail } from './errors.js';
 
 export function text(value, name, max, optional = false) {
   if (optional && (value === undefined || value === null || value === '')) return null;
